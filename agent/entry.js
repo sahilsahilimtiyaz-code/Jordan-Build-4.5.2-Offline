@@ -7,8 +7,8 @@
  * in-process: profile, armed host, unlock everything, keeper, and matches
  * started from the menu with real bots.
  *
- * UI: a floating ball and a panel attached to the game Activity's decorView.
- * No overlay permission, no second app, no computer.
+ * UI: a persistent bottom-right MATCH button and a panel attached to the game
+ * Activity's decorView. No overlay permission, no second app, no computer.
  */
 import Java from 'frida-java-bridge';
 import {readBoundedUtf8} from './bounded_utf8.js';
@@ -124,7 +124,7 @@ const state = {
   bootStage: 'WAIT_15S', nativeReady: false, everReady: false, menuContinuity: false,
   lifecycle: null, app: null, uiClasses: null, uiClassReady: false, javaRegistering: false,
   lastBootstrapAttemptAt: 0, pendingActivity: null,
-  activity: null, panel: null, ball: null, ui: {}, drag: null, ballDrag: null,
+  activity: null, panel: null, matchButton: null, ui: {}, drag: null,
   mapIndex: clampIndex(prefs.mapIndex, MAPS.length, 0),
   modeIndex: clampIndex(prefs.modeIndex, MODES.length, 0),
   difficultyIndex: clampIndex(prefs.difficultyIndex, DIFFICULTIES.length, 3),
@@ -668,33 +668,43 @@ function buildUi(activity) {
   foot.addView(ui.ver, margins(LP(WRAP, WRAP), 10, 0, 0, 0));
   panel.addView(foot, margins(LP(MATCH_W, WRAP), 0, 6, 0, 0));
 
-  const panelLayout = FLP.$new(screenW - dp(36), screenH - dp(24));
-  panelLayout.gravity.value = 17;
+  // Panel is anchored bottom-right, above the MATCH button. Height is capped so the
+  // panel (plus its bottom margin) always fits on short landscape screens.
+  const panelW = Math.min(screenW - dp(32), dp(620));
+  const panelH = Math.min(screenH - dp(92), dp(430));
+
+  const panelLayout = FLP.$new(panelW, panelH);
+  panelLayout.gravity.value = 80 | 8388613;
+  panelLayout.rightMargin.value = dp(16);
+  panelLayout.bottomMargin.value = dp(76);
   const decor = Java.cast(activity.getWindow().getDecorView(), Java.use('android.view.ViewGroup'));
   decor.addView(panel, panelLayout);
 
-  // floating ball
-  const ball = text('WZ', 12, '#FFFFFF', true);
-  ball.setGravity(17);
-  ball.setLetterSpacing(0.05);
-  const ballBg = gradient(['#FFFF8A1F', '#FFD9381E'], 0, true);
-  ballBg.setStroke(dp(2), color('#CCFFFFFF'));
-  ball.setBackground(ballBg);
-  ball.setElevation(dp(20));
-  ball.setAlpha(BALL_IDLE);
-  ball.setOnTouchListener(state.uiClasses.ballDrag.$new());
-  const size = dp(42);
-  const ballLayout = FLP.$new(size, size);
-  ballLayout.gravity.value = 48 | 8388611;
-  ballLayout.leftMargin.value = dp(10);
-  ballLayout.topMargin.value = Math.round(screenH * 0.42);
-  decor.addView(ball, ballLayout);
+  // Persistent bottom-right MATCH button. It is never dragged or faded.
+  const matchButton = button(
+    'MATCH',
+    'toggle',
+    gradient(['#FFFF8A1F', '#FFE8501A'], 22),
+    13,
+    '#FFFFFF'
+  );
+
+  face(matchButton, 'sans-serif-condensed', 1);
+  matchButton.setLetterSpacing(0.12);
+  matchButton.setElevation(dp(12));
+  matchButton.setPadding(dp(18), 0, dp(18), 0);
+
+  const buttonLayout = FLP.$new(dp(118), dp(42));
+  buttonLayout.gravity.value = 80 | 8388613;
+  buttonLayout.rightMargin.value = dp(16);
+  buttonLayout.bottomMargin.value = dp(18);
+
+  decor.addView(matchButton, buttonLayout);
+
+  state.matchButton = Java.retain(matchButton);
 
   state.panel = Java.retain(panel);
-  state.ball = Java.retain(ball);
   state.panelShown = false;
-  state.ballHidden = false;
-  scheduleBallHide();
   for (const k of ['pill', 'subBar', 'listScroll', 'dTitle', 'dText', 'dNote', 'play', 'status', 'reset', 'ver'])
     ui[k] = Java.retain(ui[k]);
   for (const k of Object.keys(ui.lists)) ui.lists[k] = Java.retain(ui.lists[k]);
@@ -704,15 +714,24 @@ function buildUi(activity) {
 }
 
 function detachUi() {
-  for (const v of [state.ball, state.panel]) {
+  for (const v of [state.matchButton, state.panel]) {
     if (v === null) continue;
+
     try {
       const parent = v.getParent();
-      if (parent !== null) Java.cast(parent, Java.use('android.view.ViewGroup')).removeView(v);
-    } catch (e) { log('detach: ' + e); }
+      if (parent !== null) {
+        Java.cast(parent, Java.use('android.view.ViewGroup')).removeView(v);
+      }
+    } catch (e) {
+      log('detach: ' + e);
+    }
   }
-  state.ball = null; state.panel = null; state.ui = {}; state.activity = null;
-  state.drag = null; state.ballDrag = null;
+
+  state.matchButton = null;
+  state.panel = null;
+  state.ui = {};
+  state.activity = null;
+  state.drag = null;
 }
 
 function phaseLook() {
@@ -734,6 +753,12 @@ function refreshUi() {
   if (!ui.rows) return;
   const View = Java.use('android.view.View');
   const gfx = state.tab === 'gfx';
+  // MATCH button is hidden while a match is running
+  if (state.matchButton !== null) {
+    state.matchButton.setVisibility(
+      session.matchActive ? View.GONE.value : View.VISIBLE.value
+    );
+  }
   for (const id of Object.keys(ui.tabs)) {
     const on = (id === 'gfx') === gfx;
     ui.tabs[id].text.setTextColor(color(on ? '#FFFFFF' : C.dim));
@@ -815,69 +840,60 @@ function setStatus(value) {
   onUi(refreshUi);
 }
 
-// ---- floating ball: translucent; when idle it fades to faint (still visible). Faint: first tap brings it
-// back, next tap opens the menu ----
-const BALL_IDLE = 0.5, BALL_FAINT = 0.16, BALL_HIDE_MS = 10000;
-let ballTimer = null;
-function interp(x1, y1, x2, y2) { return Java.use('android.view.animation.PathInterpolator').$new(x1, y1, x2, y2); }
-
-function scheduleBallHide() {
-  if (ballTimer !== null) clearTimeout(ballTimer);
-  ballTimer = setTimeout(() => {
-    ballTimer = null;
-    onUi(() => {
-      if (state.ball === null || state.panelShown || state.ballDrag !== null) return;
-      state.ballHidden = true;
-      state.ball.animate().alpha(BALL_FAINT).setDuration(450).setInterpolator(interp(0.4, 0, 0.2, 1)).start();
-    });
-  }, BALL_HIDE_MS);
+// ---- panel open/close: slides up from the bottom-right MATCH button ----
+function interp(x1, y1, x2, y2) {
+  return Java.use('android.view.animation.PathInterpolator').$new(x1, y1, x2, y2);
 }
 
-function showBall() {
-  if (state.ball === null) return;
-  state.ballHidden = false;
-  state.ball.animate().alpha(state.panelShown ? 0.9 : BALL_IDLE).scaleX(1).scaleY(1)
-    .setDuration(220).setInterpolator(interp(0.2, 0.9, 0.3, 1)).start();
-  if (!state.panelShown) scheduleBallHide();
-}
-
-// iOS-like spring: grows out of the ball with a slight overshoot; quick fade on close.
 function setPanelVisible(show) {
   if (state.panel === null) return;
+
   const View = Java.use('android.view.View');
   const panel = state.panel;
   state.panelAnim = (state.panelAnim || 0) + 1;
   const token = state.panelAnim;
+
   panel.animate().cancel();
+
   if (show) {
     state.panelShown = true;
-    if (ballTimer !== null) { clearTimeout(ballTimer); ballTimer = null; }
     refreshUi();
     panel.setVisibility(View.VISIBLE.value);
-    try {
-      const ball = state.ball;
-      if (ball !== null && panel.getWidth() > 0) {
-        const bx = ball.getLeft() + ball.getTranslationX() + ball.getWidth() / 2;
-        const by = ball.getTop() + ball.getTranslationY() + ball.getHeight() / 2;
-        panel.setPivotX(Math.max(0, Math.min(panel.getWidth(), bx - panel.getLeft() - panel.getTranslationX())));
-        panel.setPivotY(Math.max(0, Math.min(panel.getHeight(), by - panel.getTop() - panel.getTranslationY())));
-      }
-    } catch (_) {}
-    panel.setAlpha(0); panel.setScaleX(0.86); panel.setScaleY(0.86);
-    panel.animate().alpha(1).scaleX(1).scaleY(1).setDuration(380)
-      .setInterpolator(interp(0.32, 1.28, 0.6, 1)).start();
-    if (state.ball !== null) state.ball.animate().alpha(0.9).setDuration(150).start();
-    state.ballHidden = false;
+
+    panel.setAlpha(0);
+    panel.setTranslationY(dp(24));
+    panel.animate()
+      .alpha(1)
+      .translationY(0)
+      .setDuration(220)
+      .setInterpolator(interp(0.2, 0.9, 0.3, 1))
+      .start();
+
+    if (state.matchButton !== null) {
+      state.matchButton.setAlpha(0.75);
+    }
   } else {
     if (!state.panelShown) return;
+
     state.panelShown = false;
-    panel.animate().alpha(0).scaleX(0.94).scaleY(0.94).setDuration(170)
-      .setInterpolator(interp(0.4, 0, 1, 1)).start();
+    panel.animate()
+      .alpha(0)
+      .translationY(dp(18))
+      .setDuration(160)
+      .setInterpolator(interp(0.4, 0, 1, 1))
+      .start();
+
     setTimeout(() => onUi(() => {
-      if (state.panelAnim === token && !state.panelShown && state.panel !== null)
+      if (state.panelAnim === token &&
+          !state.panelShown &&
+          state.panel !== null) {
         state.panel.setVisibility(View.GONE.value);
-    }), 190);
-    showBall();
+      }
+    }), 180);
+
+    if (state.matchButton !== null) {
+      state.matchButton.setAlpha(1);
+    }
   }
 }
 
@@ -1013,57 +1029,6 @@ function registerUiClasses() {
       return false;
     }}
   });
-  const ballDrag = Java.registerClass({
-    name: 'com.wzm.offline.internal.R7BallDrag',
-    implements: [OnTouchListener],
-    methods: {onTouch(_v, ev) {
-      const ball = state.ball;
-      if (ball === null || state.activity === null) return false;
-      try {
-        const a = ev.getActionMasked();
-        if (a === 0) {
-          state.ballDrag = {x: ev.getRawX(), y: ev.getRawY(), tx: ball.getTranslationX(),
-            ty: ball.getTranslationY(), moved: false, wasHidden: !!state.ballHidden};
-          if (ballTimer !== null) { clearTimeout(ballTimer); ballTimer = null; }
-          if (!state.ballHidden) { ball.setScaleX(0.9); ball.setScaleY(0.9); }
-          return true;
-        }
-        if (a === 2 && state.ballDrag !== null) {
-          const dx = ev.getRawX() - state.ballDrag.x, dy = ev.getRawY() - state.ballDrag.y;
-          if (Math.abs(dx) + Math.abs(dy) > dp(8)) {
-            if (!state.ballDrag.moved && state.ballHidden) { state.ballHidden = false; ball.setAlpha(BALL_IDLE); }
-            state.ballDrag.moved = true;
-          }
-          if (!state.ballDrag.moved) return true;
-          const decor = state.activity.getWindow().getDecorView();
-          const x = Math.max(-ball.getLeft(), Math.min(decor.getWidth() - ball.getLeft() - ball.getWidth(), state.ballDrag.tx + dx));
-          const y = Math.max(-ball.getTop(), Math.min(decor.getHeight() - ball.getTop() - ball.getHeight(), state.ballDrag.ty + dy));
-          ball.setTranslationX(x); ball.setTranslationY(y);
-          return true;
-        }
-        if (a === 1 || a === 3) {
-          ball.setScaleX(1.0); ball.setScaleY(1.0);
-          const moved = state.ballDrag !== null && state.ballDrag.moved;
-          const wasHidden = state.ballDrag !== null && state.ballDrag.wasHidden;
-          state.ballDrag = null;
-          if (moved) {
-            // snap to the nearest screen edge
-            const decor = state.activity.getWindow().getDecorView();
-            const center = ball.getLeft() + ball.getTranslationX() + ball.getWidth() / 2;
-            const target = center < decor.getWidth() / 2 ? -ball.getLeft() + dp(6)
-              : decor.getWidth() - ball.getLeft() - ball.getWidth() - dp(6);
-            ball.animate().translationX(target).setDuration(220).setInterpolator(interp(0.32, 1.2, 0.6, 1)).start();
-            if (!state.panelShown) scheduleBallHide();
-          } else if (a === 1) {
-            if (wasHidden) showBall();          // first tap on the empty spot: bring the ball back
-            else onAction('toggle');            // tap on the visible ball: open/close the menu
-          } else if (!state.panelShown) scheduleBallHide();
-          return true;
-        }
-      } catch (e) { log('ball: ' + e); }
-      return false;
-    }}
-  });
   const methods = {
     onActivityPreCreated() {}, onActivityPostCreated() {}, onActivityPreStarted() {},
     onActivityPostStarted() {}, onActivityPreResumed() {}, onActivityPostResumed() {},
@@ -1084,7 +1049,7 @@ function registerUiClasses() {
   const lifecycle = Java.registerClass({
     name: 'com.wzm.offline.internal.R7Lifecycle', implements: [callbacks], methods
   });
-  state.uiClasses = {click, drag, ballDrag, lifecycle};
+  state.uiClasses = {click, drag, lifecycle};
   state.uiClassReady = true;
   // Network guard is off: the 14 Nov test (fake Wi-Fi report) made boots stall; see R7_HANDOFF.md 14 Nov.
   if (storage.read('wzm_net_guard')) { try { installNetworkGuard(); } catch (e) { log('net guard: ' + e); } }
@@ -1098,7 +1063,7 @@ function showForActivity(activity) {
     if (!state.uiClassReady) { state.pendingActivity = Java.retain(activity); return; }
     if (String(activity.getClass().getName()) !== GAME_ACTIVITY || activity.isFinishing()) return;
     if (!uiAllowed()) { state.pendingActivity = Java.retain(activity); return; }
-    if (state.ball !== null && state.activity !== null && state.activity.equals(activity)) return;
+    if (state.matchButton !== null && state.activity !== null && state.activity.equals(activity)) return;
     detachUi();
     state.pendingActivity = null;
     buildUi(Java.retain(activity));
@@ -1153,10 +1118,18 @@ function onReadinessChanged() {
   onUi(() => {
     if (state.disposing) return;
     if (!uiAllowed()) {
-      if (state.ball !== null) state.ball.setVisibility(Java.use('android.view.View').GONE.value);
+      if (state.matchButton !== null) {
+        state.matchButton.setVisibility(
+          Java.use('android.view.View').GONE.value
+        );
+      }
       setPanelVisible(false);
-    } else if (state.ball !== null) {
-      state.ball.setVisibility(Java.use('android.view.View').VISIBLE.value);
+    } else if (state.matchButton !== null) {
+      state.matchButton.setVisibility(
+        session.matchActive
+          ? Java.use('android.view.View').GONE.value
+          : Java.use('android.view.View').VISIBLE.value
+      );
     } else if (state.pendingActivity !== null) {
       const a = state.pendingActivity;
       state.pendingActivity = null;
